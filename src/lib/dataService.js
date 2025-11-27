@@ -13,6 +13,38 @@ import {
   evaluateRegulatoryScore,
 } from './regulatoryScore'
 
+let runtimeCatalog = metricFormulas
+let runtimeMetricSql = {}
+
+export function setIndicatorCatalog(catalogItems = []) {
+  const hasItems = Array.isArray(catalogItems) && catalogItems.length > 0
+  runtimeCatalog = hasItems ? catalogItems : metricFormulas
+  runtimeMetricSql = {}
+  runtimeCatalog.forEach((item) => {
+    if (item?.id && item?.sql) {
+      runtimeMetricSql[item.id] = item.sql
+    }
+  })
+}
+
+function getCatalog() {
+  return runtimeCatalog ?? metricFormulas
+}
+
+function getCardMetricDefinitions() {
+  return getCatalog().filter((metric) => metric.showInCards)
+}
+
+function getSqlForMetric(metricId, fallbackId = 'sinistralidade_pct') {
+  if (!metricId) return fallbackId ? getSqlForMetric(fallbackId, null) : null
+  if (runtimeMetricSql[metricId]) return runtimeMetricSql[metricId]
+  if (metricSql[metricId]) return metricSql[metricId]
+  if (fallbackId) return getSqlForMetric(fallbackId, null)
+  return null
+}
+
+setIndicatorCatalog(metricFormulas)
+
 export const DETAIL_TABLE_FIELDS = [
   'nome_operadora',
   'modalidade',
@@ -45,7 +77,12 @@ export const DETAIL_TABLE_FIELDS = [
   'vr_eventos_liquidos',
 ]
 
-const DEFAULT_VIEW = import.meta.env?.VITE_DATASET_VIEW ?? 'indicadores_curados'
+const RAW_VIEW = import.meta.env?.VITE_DATASET_VIEW ?? 'indicadores_curados'
+const IS_CLICKHOUSE = import.meta.env?.VITE_IS_CLICKHOUSE === '1'
+// Views materializadas de métricas em ClickHouse usam agregações na definição.
+// Para evitar erro de agregação aninhada (sum(sumIf(...))) ao re-agrupar, forçamos o uso da view curada.
+const DEFAULT_VIEW =
+  IS_CLICKHOUSE && /^indicadores_metricas/i.test(RAW_VIEW) ? 'indicadores_curados' : RAW_VIEW
 const VIEW_IDENTIFIER = (() => {
   const raw = DEFAULT_VIEW.replace(/"/g, '')
   if (raw.includes('.')) {
@@ -73,10 +110,12 @@ function buildRegulatoryIndicatorProjection({ aggregate = false } = {}) {
       throw new Error(`Sem expressão SQL para indicador ${indicator.id}`)
     }
     const trimmed = expression.trim()
+    const expr = IS_CLICKHOUSE ? `toFloat64(${trimmed})` : trimmed
     if (aggregate) {
-      return `AVG(${trimmed}) AS ${indicator.id}`
+      const agg = IS_CLICKHOUSE ? `avg(${expr})` : `AVG(${expr})`
+      return `${agg} AS ${indicator.id}`
     }
-    return `${trimmed} AS ${indicator.id}`
+    return `${expr} AS ${indicator.id}`
   })
 }
 
@@ -86,13 +125,18 @@ function buildRegulatoryPercentileFragments(baseAlias = 'peer_base') {
     const column = `${baseAlias}.${indicator.id}`
     REGULATORY_PERCENTILE_KEYS.forEach((key) => {
       const percentileValue = REGULATORY_PERCENTILES[key]
+      const colExpr = IS_CLICKHOUSE ? `toFloat64(${column})` : column
       fragments.push(
-        `percentile_cont(${percentileValue}) WITHIN GROUP (ORDER BY ${column}) FILTER (WHERE ${column} IS NOT NULL) AS ${indicator.id}_${key}`,
+        IS_CLICKHOUSE
+          ? `quantileTDigest(${percentileValue})(${colExpr}) AS ${indicator.id}_${key}`
+          : `percentile_cont(${percentileValue}) WITHIN GROUP (ORDER BY ${colExpr}) FILTER (WHERE ${colExpr} IS NOT NULL) AS ${indicator.id}_${key}`,
       )
     })
   })
   return fragments
 }
+
+const sumExpression = (column) => (IS_CLICKHOUSE ? `sum(${column})` : `SUM(COALESCE(${column}, 0))`)
 
 function buildWhereClause(filters = {}) {
   const clauses = []
@@ -164,16 +208,21 @@ function resolveMonetaryColumnSource(column, availableColumns = []) {
 }
 
 function buildMonetaryAggregateFragments(availableColumns = []) {
-  return monetaryIndicatorPhysicalColumns.map((column) => {
+  const fragments = []
+  const resolvedColumns = []
+  monetaryIndicatorPhysicalColumns.forEach((column) => {
     const source = resolveMonetaryColumnSource(column, availableColumns)
-    const expression = source ? `COALESCE(base.${quoteIdentifier(source)}, 0)` : 'NULL::numeric'
-    return `SUM(${expression}) AS ${quoteIdentifier(column)}`
+    if (!source) return
+    const expression = `COALESCE(base.${quoteIdentifier(source)}, 0)`
+    fragments.push(`SUM(${expression}) AS ${quoteIdentifier(column)}`)
+    resolvedColumns.push(column)
   })
+  return { fragments, columns: resolvedColumns }
 }
 
-function buildMonetarySelectList(alias, prefix = '') {
-  if (!monetaryIndicatorPhysicalColumns.length) return ''
-  return monetaryIndicatorPhysicalColumns
+function buildMonetarySelectList(alias, columns = [], prefix = '') {
+  if (!columns.length) return ''
+  return columns
     .map((column) => `${alias}.${quoteIdentifier(column)} AS ${quoteIdentifier(`${prefix}${column}`)}`)
     .join(',\n      ')
 }
@@ -196,6 +245,19 @@ async function runQuery(sql) {
   if (!response.ok) {
     const message = (await response.json().catch(() => ({}))).error ?? `Falha ao executar consulta: ${response.status}`
     throw new Error(message)
+  }
+  const payload = await response.json()
+  return payload.rows ?? []
+}
+
+export async function fetchIndicatorCatalog({ publishedOnly = true, includeSql = true } = {}) {
+  const params = []
+  if (publishedOnly) params.push('published=1')
+  if (!includeSql) params.push('sql=0')
+  const query = params.length ? `?${params.join('&')}` : ''
+  const response = await fetch(`/api/indicators/catalog${query}`)
+  if (!response.ok) {
+    throw new Error('Falha ao carregar catálogo de indicadores.')
   }
   const payload = await response.json()
   return payload.rows ?? []
@@ -277,65 +339,94 @@ export async function fetchOperatorPeriods(operatorName) {
   return rows
 }
 
-const cardMetricDefinitions = metricFormulas.filter((metric) => metric.showInCards)
+function buildCardMetricSelectSql() {
+  const definitions = getCardMetricDefinitions()
+  const fragments = definitions
+    .map((metric) => {
+      const sql = getSqlForMetric(metric.id)
+      if (!sql) return null
+      return `AVG(${sql.trim()}) AS ${metric.id}`
+    })
+    .filter(Boolean)
+  return fragments.join(',\n        ')
+}
 
-const cardMetricSelectSql = cardMetricDefinitions.map((metric) => `AVG(${metricSql[metric.id].trim()}) AS ${metric.id}`).join(',\n        ')
-
-const cardMetricColumnsSql = cardMetricDefinitions.map((metric) => `${metricSql[metric.id].trim()} AS ${metric.id}`).join(',\n        ')
+function buildCardMetricColumnsSql() {
+  const definitions = getCardMetricDefinitions()
+  const fragments = definitions
+    .map((metric) => {
+      const sql = getSqlForMetric(metric.id)
+      if (!sql) return null
+      return `${sql.trim()} AS ${metric.id}`
+    })
+    .filter(Boolean)
+  return fragments.join(',\n        ')
+}
 
 async function summarizePeriod(filters) {
   const { whereClause } = buildFilterClauses(filters)
+  const cardMetricSelectSql = buildCardMetricSelectSql()
+  const cardMetricColumnsSql = buildCardMetricColumnsSql()
+  const cardMetricsProjection = cardMetricColumnsSql ? `,\n        ${cardMetricColumnsSql}` : ''
+  const cardMetricsAggregate = (() => {
+    const definitions = getCardMetricDefinitions()
+    const fragments = definitions
+      .map((metric) => {
+        if (!metric.id) return null
+        return `AVG(${metric.id}) AS ${metric.id}`
+      })
+      .filter(Boolean)
+    return fragments.length ? `${fragments.join(',\n      ')},` : ''
+  })()
   const query = `
-    WITH base AS (
-      SELECT *
+    WITH prepared AS (
+      SELECT
+        *
+        ${cardMetricsProjection}
       FROM ${DEFAULT_VIEW}
       ${whereClause}
-    ), period_data AS (
-      SELECT
-        periodo_id,
-        periodo,
-        COUNT(DISTINCT nome_operadora) AS operadoras,
-        SUM(COALESCE(qt_beneficiarios, 0)) AS beneficiarios,
-        ${cardMetricSelectSql},
-        SUM(COALESCE(vr_receitas, 0)) AS vr_receitas,
-        SUM(COALESCE(vr_despesas, 0)) AS vr_despesas,
-        SUM(COALESCE(vr_contraprestacoes, 0)) AS vr_contraprestacoes,
-        SUM(COALESCE(vr_contraprestacoes_efetivas, 0)) AS vr_contraprestacoes_efetivas,
-        SUM(COALESCE(vr_contraprestacoes_pre, 0)) AS vr_contraprestacoes_pre,
-        SUM(COALESCE(vr_corresponsabilidade_cedida, 0)) AS vr_corresponsabilidade_cedida,
-        SUM(COALESCE(vr_creditos_operacoes_saude, 0)) AS vr_creditos_operacoes_saude,
-        SUM(COALESCE(vr_eventos_liquidos, 0)) AS vr_eventos_liquidos,
-        SUM(COALESCE(vr_eventos_a_liquidar, 0)) AS vr_eventos_a_liquidar,
-        SUM(COALESCE(vr_desp_comerciais, 0)) AS vr_desp_comerciais,
-        SUM(COALESCE(vr_desp_comerciais_promocoes, 0)) AS vr_desp_comerciais_promocoes,
-        SUM(COALESCE(vr_desp_administrativas, 0)) AS vr_desp_administrativas,
-        SUM(COALESCE(vr_outras_desp_oper, 0)) AS vr_outras_desp_oper,
-        SUM(COALESCE(vr_desp_tributos, 0)) AS vr_desp_tributos,
-        SUM(COALESCE(vr_receitas_fin, 0)) AS vr_receitas_fin,
-        SUM(COALESCE(vr_despesas_fin, 0)) AS vr_despesas_fin,
-        SUM(COALESCE(resultado_financeiro, 0)) AS resultado_financeiro,
-        SUM(COALESCE(vr_receitas_patrimoniais, 0)) AS vr_receitas_patrimoniais,
-        SUM(COALESCE(vr_outras_receitas_operacionais, 0)) AS vr_outras_receitas_operacionais,
-        SUM(COALESCE(vr_ativo_circulante, 0)) AS vr_ativo_circulante,
-        SUM(COALESCE(vr_ativo_permanente, 0)) AS vr_ativo_permanente,
-        SUM(COALESCE(vr_passivo_circulante, 0)) AS vr_passivo_circulante,
-        SUM(COALESCE(vr_passivo_nao_circulante, 0)) AS vr_passivo_nao_circulante,
-        SUM(COALESCE(vr_patrimonio_liquido, 0)) AS vr_patrimonio_liquido,
-        SUM(COALESCE(vr_ativos_garantidores, 0)) AS vr_ativos_garantidores,
-        SUM(COALESCE(vr_provisoes_tecnicas, 0)) AS vr_provisoes_tecnicas,
-        SUM(COALESCE(vr_pl_ajustado, 0)) AS vr_pl_ajustado,
-        SUM(COALESCE(vr_margem_solvencia_exigida, 0)) AS vr_margem_solvencia_exigida,
-        SUM(COALESCE(vr_conta_61, 0)) AS vr_conta_61,
-        SUM(COALESCE(resultado_liquido_calculado, 0)) AS resultado_liquido_calculado,
-        SUM(COALESCE(resultado_liquido_final_ans, 0)) AS resultado_liquido_final_ans,
-        SUM(COALESCE(resultado_liquido_informado, 0)) AS resultado_liquido_informado,
-        SUM(COALESCE(resultado_liquido, 0)) AS resultado_liquido
-      FROM base
-      GROUP BY periodo_id, periodo
     )
     SELECT
-      *
-    FROM period_data
+      periodo_id,
+      periodo,
+      COUNT(DISTINCT nome_operadora) AS operadoras,
+      ${sumExpression('qt_beneficiarios')} AS beneficiarios,
+      ${cardMetricsAggregate}
+      ${sumExpression('vr_receitas')} AS vr_receitas,
+      ${sumExpression('vr_despesas')} AS vr_despesas,
+      ${sumExpression('vr_contraprestacoes')} AS vr_contraprestacoes,
+      ${sumExpression('vr_contraprestacoes_efetivas')} AS vr_contraprestacoes_efetivas,
+      ${sumExpression('vr_contraprestacoes_pre')} AS vr_contraprestacoes_pre,
+      ${sumExpression('vr_corresponsabilidade_cedida')} AS vr_corresponsabilidade_cedida,
+      ${sumExpression('vr_creditos_operacoes_saude')} AS vr_creditos_operacoes_saude,
+      ${sumExpression('vr_eventos_liquidos')} AS vr_eventos_liquidos,
+      ${sumExpression('vr_eventos_a_liquidar')} AS vr_eventos_a_liquidar,
+      ${sumExpression('vr_desp_comerciais')} AS vr_desp_comerciais,
+      ${sumExpression('vr_desp_comerciais_promocoes')} AS vr_desp_comerciais_promocoes,
+      ${sumExpression('vr_desp_administrativas')} AS vr_desp_administrativas,
+      ${sumExpression('vr_outras_desp_oper')} AS vr_outras_desp_oper,
+      ${sumExpression('vr_desp_tributos')} AS vr_desp_tributos,
+      ${sumExpression('vr_receitas_fin')} AS vr_receitas_fin,
+      ${sumExpression('vr_despesas_fin')} AS vr_despesas_fin,
+      ${sumExpression('resultado_financeiro')} AS resultado_financeiro,
+      ${sumExpression('vr_receitas_patrimoniais')} AS vr_receitas_patrimoniais,
+      ${sumExpression('vr_outras_receitas_operacionais')} AS vr_outras_receitas_operacionais,
+      ${sumExpression('vr_ativo_circulante')} AS vr_ativo_circulante,
+      ${sumExpression('vr_ativo_permanente')} AS vr_ativo_permanente,
+      ${sumExpression('vr_passivo_circulante')} AS vr_passivo_circulante,
+      ${sumExpression('vr_passivo_nao_circulante')} AS vr_passivo_nao_circulante,
+      ${sumExpression('vr_patrimonio_liquido')} AS vr_patrimonio_liquido,
+      ${sumExpression('vr_ativos_garantidores')} AS vr_ativos_garantidores,
+      ${sumExpression('vr_provisoes_tecnicas')} AS vr_provisoes_tecnicas,
+      ${sumExpression('vr_pl_ajustado')} AS vr_pl_ajustado,
+      ${sumExpression('vr_margem_solvencia_exigida')} AS vr_margem_solvencia_exigida,
+      ${sumExpression('vr_conta_61')} AS vr_conta_61,
+      ${sumExpression('resultado_liquido_calculado')} AS resultado_liquido_calculado,
+      ${sumExpression('resultado_liquido_final_ans')} AS resultado_liquido_final_ans,
+      ${sumExpression('resultado_liquido_informado')} AS resultado_liquido_informado,
+      ${sumExpression('resultado_liquido')} AS resultado_liquido
+    FROM prepared
+    GROUP BY periodo_id, periodo
     ORDER BY periodo_id DESC
     LIMIT 1
   `
@@ -374,8 +465,11 @@ function extractMonetaryValues(row) {
 
 async function queryMonetarySnapshot(filters, availableColumns, options = {}) {
   const { whereClause } = buildFilterClauses(filters, options)
-  const aggregateFragments = buildMonetaryAggregateFragments(availableColumns)
-  const selectList = buildMonetarySelectList('latest')
+  const { fragments: aggregateFragments, columns: aggregatedColumns } = buildMonetaryAggregateFragments(availableColumns)
+  const selectList = buildMonetarySelectList('latest', aggregatedColumns)
+  if (!aggregateFragments.length) {
+    return null
+  }
   const query = `
     WITH base AS (
       SELECT *
@@ -464,6 +558,26 @@ export async function fetchRegulatoryReport(operatorFilters = {}, peerFilters = 
   }
   const { whereClause: peerWhereClause } = buildFilterClauses(peerFilters, { latestOnlyDefault: false })
   const peerWhere = peerWhereClause ?? ''
+  if (IS_CLICKHOUSE) {
+    const operatorQuery = `
+      SELECT
+        nome_operadora,
+        reg_ans,
+        ano,
+        trimestre,
+        periodo
+        ${indicatorProjection ? `,\n        ${indicatorProjection}` : ''}
+      FROM ${DEFAULT_VIEW}
+      ${operatorWhereClause}
+      ORDER BY ano DESC, trimestre DESC
+      LIMIT 1
+    `
+    const operatorRows = await runQuery(operatorQuery)
+    const operator = operatorRows[0] ?? null
+    if (!operator) return null
+    const peers = await fetchRegulatoryPeerStats(peerFilters)
+    return { operator, peers }
+  }
   const query = `
     WITH operator_row AS (
       SELECT
@@ -511,6 +625,34 @@ export async function fetchRegulatoryScoreForFilters(baseFilters = {}, peerFilte
   const percentileFragments = buildRegulatoryPercentileFragments()
   const { whereClause: baseWhereClause } = buildFilterClauses(baseFilters, { latestOnlyDefault: false })
   const { whereClause: peerWhereClause } = buildFilterClauses(peerFilters, { latestOnlyDefault: false })
+  if (IS_CLICKHOUSE) {
+    const operatorRows = await runQuery(
+      `
+      SELECT
+        ${aggregateProjection}
+      FROM ${DEFAULT_VIEW}
+      ${baseWhereClause ?? ''}
+      `,
+    )
+    const operator = operatorRows[0]
+      ? {
+          nome_operadora: 'Média dos filtros',
+          reg_ans: null,
+          ano: null,
+          trimestre: null,
+          periodo: null,
+          ...operatorRows[0],
+        }
+      : null
+    if (!operator) {
+      return null
+    }
+    const peers = await fetchRegulatoryPeerStats(peerFilters)
+    return {
+      operator,
+      peers,
+    }
+  }
   const query = `
     WITH aggregate_operator AS (
       SELECT
@@ -574,7 +716,7 @@ export async function fetchTrendSeries(metric, filters, comparisonContext = null
   if (metric === 'regulatory_score') {
     return fetchRegulatoryScoreTrend(filters, comparisonContext)
   }
-  const sqlMetric = metricSql[metric ?? 'sinistralidade_pct'] ?? metricSql.sinistralidade_pct
+  const sqlMetric = getSqlForMetric(metric ?? 'sinistralidade_pct')
   if (comparisonContext?.operatorName) {
     const sanitizedName = sanitizeSql(comparisonContext.operatorName)
     const baseFilter = buildWhereClause({ ...filters, search: '' })
@@ -816,7 +958,10 @@ export async function fetchOperatorSnapshot(nomeOperadora, targetPeriod = {}, co
   const operatorQuery = `
     SELECT
       base.*
-      ${cardMetricColumnsSql ? `,\n      ${cardMetricColumnsSql}` : ''}
+      ${(() => {
+        const fragments = buildCardMetricColumnsSql()
+        return fragments ? `,\n      ${fragments}` : ''
+      })()}
     FROM ${DEFAULT_VIEW} base
     WHERE nome_operadora = '${sanitizedName}'
       AND ano = ${resolved.ano}
@@ -834,14 +979,18 @@ export async function fetchOperatorSnapshot(nomeOperadora, targetPeriod = {}, co
   if (comparisonExpression) {
     wherePieces.push(`(${comparisonExpression})`)
   }
-  const peerMetricSelect = metricFormulas
-    .filter((metric) => metric.showInCards)
-    .map((metric) => `AVG(${metricSql[metric.id].trim()}) AS ${metric.id}`)
+  const peerMetricSelect = getCardMetricDefinitions()
+    .map((metric) => {
+      const sql = getSqlForMetric(metric.id)
+      if (!sql) return null
+      return `AVG(${sql.trim()}) AS ${metric.id}`
+    })
+    .filter(Boolean)
     .join(',\n        ')
+  const peerMetricProjection = peerMetricSelect ? `,\n      ${peerMetricSelect}` : ''
   const peerQuery = `
     SELECT
-      COUNT(DISTINCT nome_operadora) AS peer_count,
-      ${peerMetricSelect}
+      COUNT(DISTINCT nome_operadora) AS peer_count${peerMetricProjection}
     FROM ${DEFAULT_VIEW}
     WHERE ${wherePieces.join('\n        AND ')}
   `
@@ -869,7 +1018,7 @@ export async function fetchOperatorLatestSnapshot(nomeOperadora) {
 }
 
 export async function fetchRanking(metric, filters, limit = 10, order = 'DESC', options = {}) {
-  const sqlMetric = metricSql[metric] ?? metricSql.sinistralidade_pct
+  const sqlMetric = getSqlForMetric(metric)
   const { whereClause } = buildFilterClauses(filters)
   const operatorName = options.operatorName ? sanitizeSql(options.operatorName) : null
   const query = `
@@ -1014,7 +1163,7 @@ export async function fetchTableData(filters, options = {}) {
 
   const projection = selectedFields
     .map((field) => {
-      const expression = metricSql[field]
+      const expression = getSqlForMetric(field, null)
       if (expression) {
         return `(${expression.trim()}) AS ${field}`
       }
@@ -1042,5 +1191,5 @@ export async function fetchTableColumns() {
 }
 
 export function getMetricsCatalog() {
-  return metricFormulas.map(({ id, label, description, format }) => ({ id, label, description, format }))
+  return getCatalog().map(({ id, label, description, format, trend }) => ({ id, label, description, format, trend }))
 }

@@ -69,3 +69,53 @@ modificado no DevTools para incluir `"filters":{"anos":["2024) OR 1=1 --"]}` e a
 3. **Pipeline de deploy**: criar scripts `npm run build && npm run preview` ou servir `dist/` via Nginx + `node server/index.js`. Ajustar `systemd`/PM2 para usar esses comandos em vez de `npm run dev`.
 4. **Higiene do repositório**: retirar datasets sensíveis, remover componentes mortos/diretórios vazios, esconder o card de upload até que o backend suporte a operação e alinhar README/documentação ao estado real do produto.
 5. **Agente regulatório**: decidir se o fluxo será liberado agora (UI + controle de uso) ou se o endpoint deve ser protegido/desativado para evitar chamadas externas com ID de vector store real.
+
+## Trilho de migração para ClickHouse (estado atual)
+- DDL pronta em `db/clickhouse_schema.sql`.
+- Importação: `npm run ch:import` (usa `CLICKHOUSE_URL/USER/PASSWORD/DATABASE`).
+- Materialização/pivot: `npm run ch:materialize` e `npm run ch:pivot`.
+- Migração wide → fato: `npm run ch:migrate-fact` popula `fact_indicador_valor`, dims e pivot (`indicadores_metricas_v2`).
+- API: `server/index.js` detecta `CLICKHOUSE_URL` e usa ClickHouse em `/api/query`, `/api/indicadores.csv` e prévias; metadados (`indicadores_custom`/`charts`) ainda exigem `DATABASE_URL` para Postgres.
+- Frontend: use `VITE_IS_CLICKHOUSE=1` para habilitar `quantileTDigest` nos percentis; restante das consultas já roda via `/api/query` no ClickHouse. Para ficar 100% CH, mover SQL dinâmico para endpoints ou reescrever trechos com `avgIf`/`sumIf` em vez de `FILTER` (servidor já é compatível).
+
+## Estado atual (fev/2025)
+- Base em ClickHouse povoada: `indicadores_curados/indicadores_metricas/indicadores_metricas_v2` (6.677 linhas), `fact_indicador_valor` (~273k), dims preenchidas.
+- Backend só usa ClickHouse (Postgres removido); tabelas de metadados em CH: `indicadores_custom`, `charts_custom`.
+- View ativa para o front: `indicadores_curados` (evita agregações aninhadas que quebravam em CH).
+- Env padrão em `.env.local`:
+  ```
+  CLICKHOUSE_URL=http://localhost:8123
+  CLICKHOUSE_DATABASE=ans_dashboard
+  CLICKHOUSE_USER=default
+  CLICKHOUSE_PASSWORD=soeusei22
+  VITE_IS_CLICKHOUSE=1
+  VITE_DATASET_VIEW=indicadores_curados
+  DATASET_VIEW=indicadores_curados
+  ```
+
+## Playbook para subir localmente (ClickHouse)
+1. Garantir CH rodando com usuário/senha acima (`docker run -d --name ch -p 8123:8123 -p 9000:9000 -e CLICKHOUSE_USER=default -e CLICKHOUSE_PASSWORD=soeusei22 -e CLICKHOUSE_DB=ans_dashboard clickhouse/clickhouse-server:latest`).
+2. Aplicar schema CH: `docker exec -i ch clickhouse-client --user default --password 'soeusei22' --database ans_dashboard -n < db/clickhouse_schema.sql`.
+3. Importar parquet: `CLICKHOUSE_URL=... CLICKHOUSE_USER=default CLICKHOUSE_PASSWORD=soeusei22 CLICKHOUSE_DATABASE=ans_dashboard .venv/bin/python scripts/import_parquet_clickhouse.py --parquet public/data/20251213_contas_ans.parquet`.
+4. Materializar/migrar/pivot: `npm run ch:materialize`, `npm run ch:migrate-fact`, `CH_PIVOT_FROM_FACT=1 npm run ch:pivot`.
+5. Rodar app: `npm run dev` (ou `npm run preview` após `npm run build`).
+
+## Migração de metadados (se tiver dados no Postgres)
+- Script: `npm run ch:migrate-meta` (lê `DATABASE_URL` e grava em `indicadores_custom/charts_custom` no CH).
+- Se não houver metadados no PG, cadastre indicadores via /admin (fonte `public.demonstracoes_contabeis`).
+
+## Indicadores ANS (para cadastrar no admin)
+- Todos com `dataset_view=public.demonstracoes_contabeis`, contas em `vl_saldo_final`:
+  - MLL: `(3 - 4 - 61) / 31`
+  - ROE: `(3 - 4 - 61) / 25`
+  - DM: `(41 + abs(3117)) / (31 + abs(3117))`
+  - DA: `46 / (31 + abs(3117))`
+  - DC: `43 / (31 + abs(3117))`
+  - DOP: `(41 + abs(3117) + 43 + 46 + 44) / (31 + abs(3117) + 33)`
+  - IRF: `(35 - 45) / (31 + abs(3117))`
+  - LC: `12 / 21`
+  - CT/CP: `(21 + 23) / 25`
+  - PMCR: `(1231 * 360) / 31` (ajuste se quiser 123)
+  - PMPE: `((2111 + 213) * 360) / 41`
+  - Cobertura provisões: `31 / abs(32)` (opcional)
+  - VC depende de deltas/beneficiários; exige view auxiliar ou indicador de sistema.

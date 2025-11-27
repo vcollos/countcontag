@@ -121,6 +121,7 @@ function App() {
     resetComparisonFiltersState,
     monetarySummary,
     regulatoryScore,
+    indicatorCatalog,
   } = useDashboardController()
 
   const comparisonLabel = useMemo(() => describeComparisonFilters(comparisonFilters), [comparisonFilters])
@@ -285,6 +286,7 @@ function App() {
               peerLabel={comparisonLabel}
               fallbackPeriods={periodOptions}
               regulatoryScore={regulatoryScore}
+              indicatorCatalog={indicatorCatalog}
             />
             <div className="grid gap-6 lg:grid-cols-2 lg:items-stretch">
               <RankingChart
@@ -296,6 +298,7 @@ function App() {
                 onOrderChange={setRankingOrder}
                 operatorName={operatorInsight?.operatorName}
                 comparisonLabel={comparisonLabel}
+                indicatorCatalog={indicatorCatalog}
               />
               <MonetarySummary summary={monetarySummary} isLoading={isQuerying} className="h-full" />
             </div>
@@ -306,6 +309,7 @@ function App() {
               isLoading={trendSeries.isLoading || isQuerying}
               primaryLabel={trendPrimaryLabel}
               comparisonLabel={comparisonLabel}
+              indicatorCatalog={indicatorCatalog}
             />
             <DataTable rows={tableData.rows ?? []} columns={tableData.columns ?? []} isLoading={isQuerying} />
           </div>

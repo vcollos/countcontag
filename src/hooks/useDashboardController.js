@@ -14,19 +14,21 @@ import {
   fetchAvailablePeriods,
   fetchRegulatoryReport,
   fetchRegulatoryScoreForFilters,
+  fetchIndicatorCatalog,
+  setIndicatorCatalog as setRuntimeIndicatorCatalog,
 } from '../lib/dataService'
 import { DEFAULT_COMPARISON_FILTERS, comparisonFiltersToQuery, sanitizeComparisonFilters } from '../lib/comparisonModes'
 import { metricFormulas } from '../lib/metricFormulas'
 import { evaluateRegulatoryScore } from '../lib/regulatoryScore'
 
-const rankingCatalog = metricFormulas.filter((metric) => metric.showInCards)
 const DEFAULT_RANKING_METRIC = 'regulatory_score'
 
-const getMetricTrend = (metricId) => {
+const getMetricTrend = (metricId, catalog = []) => {
   if (metricId === 'regulatory_score') return 'higher'
-  return rankingCatalog.find((metric) => metric.id === metricId)?.trend ?? 'higher'
+  const collection = Array.isArray(catalog) && catalog.length ? catalog : null
+  return collection?.find((metric) => metric.id === metricId)?.trend ?? 'higher'
 }
-const getMetricOrder = (metricId) => (getMetricTrend(metricId) === 'lower' ? 'ASC' : 'DESC')
+const getMetricOrder = (metricId, catalog = []) => (getMetricTrend(metricId, catalog) === 'lower' ? 'ASC' : 'DESC')
 
 const defaultFilters = {
   modalidades: [],
@@ -42,6 +44,32 @@ const defaultFilters = {
 const defaultOptions = {
   operadoras: [],
 }
+
+const CLIENT_DATASET_VIEW = import.meta.env?.VITE_DATASET_VIEW ?? 'indicadores_curados'
+
+const normalizeCatalog = (items = []) =>
+  (items ?? [])
+    .map((item) => ({
+      id: item.id ?? item.slug ?? item.nome,
+      label: item.label ?? item.nome ?? item.slug ?? '',
+      description: item.description ?? item.descricao ?? '',
+      format: item.format ?? item.formatoValor ?? item.formato_valor ?? 'percent',
+      trend: item.trend ?? 'higher',
+      showInCatalog: item.showInCatalog ?? item.show_in_catalog ?? true,
+      showInCards: item.showInCards ?? item.show_in_cards ?? false,
+      sql: item.sql ?? item.formulaSql ?? item.expression ?? item.sqlExpression ?? item.sql_expression ?? null,
+      published: item.published ?? false,
+      systemBase: item.systemBase ?? item.system_base ?? false,
+      datasetView: item.datasetView ?? item.dataset_view ?? CLIENT_DATASET_VIEW,
+    }))
+    .filter(
+      (item) =>
+        item.id &&
+        item.sql &&
+        (!item.datasetView || item.datasetView === CLIENT_DATASET_VIEW || item.datasetView === `"${CLIENT_DATASET_VIEW}"`),
+    )
+
+const fallbackCatalog = normalizeCatalog(metricFormulas.map((item) => ({ ...item, published: true, datasetView: CLIENT_DATASET_VIEW })))
 
 const createDefaultComparisonFilters = () => sanitizeComparisonFilters(DEFAULT_COMPARISON_FILTERS)
 
@@ -79,11 +107,12 @@ export function useDashboardController() {
   const [filters, setFilters] = useState({ ...defaultFilters })
   const [options, setOptions] = useState(defaultOptions)
   const [periodOptions, setPeriodOptions] = useState([])
+  const [indicatorCatalog, setIndicatorCatalogState] = useState(fallbackCatalog)
   const [kpis, setKpis] = useState(null)
   const [monetarySummary, setMonetarySummary] = useState(null)
   const [rankingMetricState, setRankingMetricState] = useState(DEFAULT_RANKING_METRIC)
   const [rankingData, setRankingData] = useState({ rows: [], operatorRow: null })
-  const [rankingOrder, setRankingOrder] = useState(() => getMetricOrder(DEFAULT_RANKING_METRIC))
+  const [rankingOrder, setRankingOrder] = useState(() => getMetricOrder(DEFAULT_RANKING_METRIC, fallbackCatalog))
   const [trendMetric, setTrendMetric] = useState(DEFAULT_RANKING_METRIC)
   const [trendSeries, setTrendSeries] = useState({ rows: [], isLoading: false })
   const [tableData, setTableData] = useState({ rows: [], columns: [] })
@@ -194,6 +223,23 @@ export function useDashboardController() {
   }, [periodOptions, operatorPeriod?.ano, operatorPeriod?.trimestre])
 
   useEffect(() => {
+    const availableCardMetrics = (indicatorCatalog ?? []).filter((item) => item.showInCards)
+    if (rankingMetricState !== 'regulatory_score' && availableCardMetrics.every((m) => m.id !== rankingMetricState)) {
+      const next = availableCardMetrics[0]?.id ?? 'regulatory_score'
+      setRankingMetricState(next)
+      setRankingOrder(getMetricOrder(next, indicatorCatalog))
+    }
+    if (trendMetric !== 'regulatory_score' && availableCardMetrics.every((m) => m.id !== trendMetric)) {
+      const next = availableCardMetrics[0]?.id ?? 'regulatory_score'
+      setTrendMetric(next)
+    }
+  }, [indicatorCatalog, rankingMetricState, trendMetric])
+
+  useEffect(() => {
+    setRuntimeIndicatorCatalog(indicatorCatalog)
+  }, [indicatorCatalog])
+
+  useEffect(() => {
     let cancelled = false
     async function bootstrap() {
       try {
@@ -221,8 +267,16 @@ export function useDashboardController() {
         const loadedSource = await loadInitialDataset()
         if (cancelled) return
         setSourceInfo(loadedSource)
-        const [operatorNames, availablePeriods] = await Promise.all([fetchOperatorOptions(), fetchAvailablePeriods()])
+        const [operatorNames, availablePeriods, catalogResponse] = await Promise.all([
+          fetchOperatorOptions(),
+          fetchAvailablePeriods(),
+          fetchIndicatorCatalog().catch(() => fallbackCatalog),
+        ])
         if (cancelled) return
+        const normalizedCatalog = normalizeCatalog(catalogResponse)
+        const resolvedCatalog = normalizedCatalog.length ? normalizedCatalog : fallbackCatalog
+        setIndicatorCatalogState(resolvedCatalog)
+        setRuntimeIndicatorCatalog(resolvedCatalog)
         setOptions({
           operadoras: operatorNames,
         })
@@ -503,10 +557,13 @@ export function useDashboardController() {
     setComparisonFiltersDraft(sanitized)
   }
 
-  const setRankingMetric = useCallback((nextMetric) => {
-    setRankingMetricState(nextMetric)
-    setRankingOrder(getMetricOrder(nextMetric))
-  }, [])
+  const setRankingMetric = useCallback(
+    (nextMetric) => {
+      setRankingMetricState(nextMetric)
+      setRankingOrder(getMetricOrder(nextMetric, indicatorCatalog))
+    },
+    [indicatorCatalog],
+  )
 
   function updateFilters(partial) {
     setFilters((prev) => ({
@@ -549,6 +606,7 @@ export function useDashboardController() {
     trendMetric,
     setTrendMetric,
     trendSeries,
+    indicatorCatalog,
     tableData,
     isQuerying,
     isUploading,

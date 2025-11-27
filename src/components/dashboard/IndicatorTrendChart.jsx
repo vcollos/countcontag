@@ -3,26 +3,19 @@ import { Line, LineChart, CartesianGrid, XAxis, YAxis } from 'recharts'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui/card'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select'
 import { ChartContainer, ChartTooltip, ChartTooltipContent } from '../ui/chart'
-import { metricFormulas } from '../../lib/metricFormulas'
 import { formatNumber, formatPercent, toNumber } from '../../lib/utils'
-
-const metricOptions = [
-  {
-    id: 'regulatory_score',
-    label: 'Score regulatório ponderado',
-    format: 'score',
-  },
-  ...metricFormulas
-    .filter((metric) => metric.showInCards)
-    .map((metric) => ({
-      id: metric.id,
-      label: metric.label,
-      format: metric.format,
-    })),
-]
 
 const OPERATOR_COLOR = '#550039'
 const FILTER_AVERAGE_COLOR = '#e1ff7b'
+
+function normalizeFormat(value) {
+  const raw = (value ?? '').toLowerCase()
+  if (raw === 'percentual' || raw === 'percent') return 'percent'
+  if (raw === 'moeda' || raw === 'currency') return 'currency'
+  if (raw === 'decimal' || raw === 'absoluto' || raw === 'number') return 'decimal'
+  if (raw === 'days') return 'days'
+  return value
+}
 
 function formatMetricValue(value, format, { compact = false } = {}) {
   if (value === null || value === undefined || Number.isNaN(value)) {
@@ -62,7 +55,23 @@ function IndicatorTrendChart({
   isLoading = false,
   primaryLabel,
   comparisonLabel,
+  indicatorCatalog = [],
 }) {
+  const metricOptions = useMemo(() => {
+    const published = (indicatorCatalog ?? []).filter((metric) => metric.showInCards)
+        return [
+          {
+            id: 'regulatory_score',
+            label: 'Score regulatório ponderado',
+            format: 'score',
+          },
+          ...published.map((metric) => ({
+            id: metric.id,
+            label: metric.label ?? metric.nome ?? metric.id,
+            format: normalizeFormat(metric.format ?? metric.formatoValor ?? metric.formato_valor),
+          })),
+        ]
+  }, [indicatorCatalog])
   const selectedMetric = metricOptions.find((item) => item.id === metric) ?? metricOptions[0]
   const chartId = useId().replace(/:/g, '')
 

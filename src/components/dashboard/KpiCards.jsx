@@ -1,21 +1,11 @@
+import { useMemo } from 'react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui/card'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select'
 import { cn, formatNumber, formatPercent } from '../../lib/utils'
-import { metricFormulas } from '../../lib/metricFormulas'
 import { Badge } from '../ui/badge'
 import { REGULATORY_BASE_TEXT } from '../../lib/regulatoryScore'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '../ui/tooltip'
 import { Info } from 'lucide-react'
-
-const indicatorSpec = metricFormulas
-  .filter((metric) => metric.showInCards)
-  .map((metric) => ({
-    key: metric.id,
-    label: metric.label,
-    format: metric.format,
-    direction: metric.trend ?? 'higher',
-    formula: metric.description ?? '',
-  }))
 
 function formatValue(value, format) {
   if (value === null || value === undefined || Number.isNaN(value)) {
@@ -138,7 +128,29 @@ function KpiCards({
   peerLabel,
   fallbackPeriods = [],
   regulatoryScore = null,
+  indicatorCatalog = [],
 }) {
+  const normalizeFormat = (value) => {
+    const raw = (value ?? '').toLowerCase()
+    if (raw === 'percentual' || raw === 'percent') return 'percent'
+    if (raw === 'moeda' || raw === 'currency') return 'currency'
+    if (raw === 'decimal' || raw === 'absoluto' || raw === 'number') return 'decimal'
+    if (raw === 'days') return 'days'
+    return value
+  }
+  const indicatorSpec = useMemo(
+    () =>
+      (indicatorCatalog ?? [])
+        .filter((metric) => metric.showInCards)
+        .map((metric) => ({
+          key: metric.id,
+          label: metric.label ?? metric.nome ?? metric.id,
+          format: normalizeFormat(metric.format ?? metric.formatoValor ?? metric.formato_valor),
+          direction: metric.trend ?? 'higher',
+          formula: metric.description ?? metric.descricao ?? '',
+        })),
+    [indicatorCatalog],
+  )
   const operatorName = snapshot?.operatorName
   const selectedPeriod = snapshot?.selectedPeriod ?? period
   const periodOptions = operatorName ? snapshot?.availablePeriods ?? [] : fallbackPeriods ?? []

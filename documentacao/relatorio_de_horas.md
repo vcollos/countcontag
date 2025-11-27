@@ -13,6 +13,27 @@ _Período reportado: desenvolvimento concluído até 14/02/2025 (diagnóstico em
 
 ---
 
+## Tabela de horas e valores (R$150/h)
+
+| Módulo | Principais entregas | Horas | Valor |
+| --- | --- | --- | --- |
+| Planejamento regulatório e arquitetura de dados | Mapeamento RN 518/472/574/630, dicionário e desenho bronze/prata/ouro (`documentacao/*.md`) | 50h | R$ 7.500,00 |
+| Reuniões e governança | Kickoffs/BI/contabilidade/TI, decisões de hospedagem e segurança | 32h | R$ 4.800,00 |
+| Ingestão de dados ANS | Scripts de importação CSV/Parquet e organização de `public/data/` | 20h | R$ 3.000,00 |
+| Camada Bronze | Staging/tipagem/normalização inicial dos demonstrativos | 18h | R$ 2.700,00 |
+| Camada Prata | Normalização, dimensões auxiliares e filtros consistentes (`dataService`, views) | 16h | R$ 2.400,00 |
+| Camada Ouro | Consolidação de métricas e agregações prontas para visualização | 12h | R$ 1.800,00 |
+| Materialização e viewtables | `scripts/materialize_metrics.js`, views prontas para consultas repetidas | 10h | R$ 1.500,00 |
+| Fórmulas de indicadores | Tradução das fórmulas ANS para SQL/`metricFormulas` e arredondamentos | 18h | R$ 2.700,00 |
+| Reconciliação com números ANS | Comparação dashboard x valores oficiais e registro de desvios | 12h | R$ 1.800,00 |
+| Testes de consultas e API | Exercícios via `/api/query`, validação de filtros e cenários extremos | 8h | R$ 1.200,00 |
+| Agrupamentos/comparações | Ranking, pares, séries históricas e segmentações no frontend | 12h | R$ 1.800,00 |
+| Ajustes visuais e gráficos | Escalas/cores/tooltips, revisão responsiva e componentes atualizados | 8h | R$ 1.200,00 |
+| Otimizações de API e operação | Revisão do Express/proxy, logs/limites, scripts `start-dashboard.sh`/systemd | 11h | R$ 1.650,00 |
+| **Total** | **Horas executadas** | **227h** | **R$ 34.050,00** |
+
+---
+
 ## 1. Planejamento – 50h
 
 1. **Análise documental e regulatória (18h)**  

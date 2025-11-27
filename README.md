@@ -38,7 +38,7 @@ Quando o volume de filtros e comparações aumenta, é recomendável materializa
 npm run data:materialize   # usa DATABASE_URL para se conectar
 ```
 
-Depois de gerar a view, exponha-a ao frontend criando um `.env.local` (ou exportando no shell) com `VITE_DATASET_VIEW=indicadores_metricas`. Assim o dashboard consulta diretamente os campos já calculados e evita repetir fórmulas pesadas a cada requisição.
+Para incluir indicadores customizados publicados na materialização, defina `INCLUDE_PUBLISHED_CUSTOM=1` antes de rodar o script. Depois de gerar a view, exponha-a ao frontend criando um `.env.local` (ou exportando no shell) com `VITE_DATASET_VIEW=indicadores_metricas`. Assim o dashboard consulta diretamente os campos já calculados e evita repetir fórmulas pesadas a cada requisição.
 
 ## Build de produção
 

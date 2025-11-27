@@ -1,25 +1,7 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/card'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select'
 import { cn, formatNumber, formatPercent, toNumber } from '../../lib/utils'
-import { metricFormulas } from '../../lib/metricFormulas'
-
-const rankingOptions = [
-  {
-    id: 'regulatory_score',
-    label: 'Score regulatório ponderado',
-    format: 'score',
-    trend: 'higher',
-  },
-  ...metricFormulas
-    .filter((metric) => metric.showInCards)
-    .map((metric) => ({
-      id: metric.id,
-      label: metric.label,
-      format: metric.format === 'percent' ? 'percent' : metric.format === 'decimal' ? 'number' : metric.format,
-      trend: metric.trend ?? 'higher',
-    })),
-]
 
 function formatValue(value, format) {
   const numeric = toNumber(value)
@@ -38,6 +20,15 @@ function formatValue(value, format) {
   return formatNumber(numeric)
 }
 
+function normalizeFormat(value) {
+  const raw = (value ?? '').toLowerCase()
+  if (raw === 'percentual' || raw === 'percent') return 'percent'
+  if (raw === 'moeda' || raw === 'currency') return 'currency'
+  if (raw === 'days') return 'days'
+  if (raw === 'decimal' || raw === 'absoluto' || raw === 'number') return 'number'
+  return value
+}
+
 function RankingChart({
   data,
   operatorRow,
@@ -47,7 +38,26 @@ function RankingChart({
   onOrderChange = () => {},
   operatorName,
   comparisonLabel,
+  indicatorCatalog = [],
 }) {
+  const rankingOptions = useMemo(() => {
+    const published = (indicatorCatalog ?? []).filter((metric) => metric.showInCards)
+        return [
+          {
+            id: 'regulatory_score',
+            label: 'Score regulatório ponderado',
+            format: 'score',
+            trend: 'higher',
+          },
+          ...published.map((metric) => ({
+            id: metric.id,
+            label: metric.label ?? metric.nome ?? metric.id,
+            format: normalizeFormat(metric.format ?? metric.formatoValor ?? metric.formato_valor),
+            trend: metric.trend ?? 'higher',
+          })),
+        ]
+  }, [indicatorCatalog])
+
   const selectedMetric = rankingOptions.find((item) => item.id === metric) ?? rankingOptions[0]
   useEffect(() => {
     if (!metric && rankingOptions[0]) {
@@ -55,7 +65,7 @@ function RankingChart({
     } else if (!rankingOptions.find((item) => item.id === metric) && rankingOptions[0]) {
       onMetricChange?.(rankingOptions[0].id)
     }
-  }, [metric, onMetricChange])
+  }, [metric, onMetricChange, rankingOptions])
   const orderDescription = order === 'ASC' ? 'Top 10 menores' : 'Top 10 maiores'
   const operatorInTop = data.some((row) => row.nome_operadora === operatorName)
 
